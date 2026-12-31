@@ -11,7 +11,10 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -28,12 +31,17 @@ class MediaControlService : Service() {
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var notificationManager: NotificationManager
 
+    private val handler = Handler(Looper.getMainLooper())
+    private var detachRunnable: Runnable? = null
+    private var serviceWakeLock: PowerManager.WakeLock? = null
+
     private var fallbackBitmap: Bitmap? = null
     private var currentArtBitmap: Bitmap? = null
     private var currentTitle = "Nada Music Player"
     private var currentArtist = "NADA Ruang Dengar"
     @Volatile private var currentArtUrl = ""
     private var currentlyPlaying = false
+    private var currentBuffering = false
     private var currentPositionMs = 0L
     private var currentDurationMs = 0L
     private var currentRate = 1f
@@ -45,6 +53,7 @@ class MediaControlService : Service() {
     companion object {
         private const val CHANNEL_ID = "nada_media_playback"
         private const val NOTIF_ID = 4101
+        private const val TRANSITION_GRACE_MS = 20_000L
 
         const val ACTION_UPDATE = "com.aep.nadamusicplayer.ACTION_UPDATE"
         const val ACTION_PLAY = "com.aep.nadamusicplayer.ACTION_PLAY"
@@ -57,6 +66,7 @@ class MediaControlService : Service() {
         private const val EXTRA_ARTIST = "artist"
         private const val EXTRA_ART_URL = "art_url"
         private const val EXTRA_PLAYING = "playing"
+        private const val EXTRA_KEEP_ALIVE = "keep_alive"
         private const val EXTRA_POSITION = "position"
         private const val EXTRA_DURATION = "duration"
         private const val EXTRA_RATE = "rate"
@@ -71,17 +81,19 @@ class MediaControlService : Service() {
             artist: String,
             artworkUrl: String,
             isPlaying: Boolean,
+            keepAlive: Boolean,
             positionMs: Long,
             durationMs: Long,
             playbackRate: Float
         ) {
-            val needFgs = isPlaying && !isRunning
+            val needFgs = (isPlaying || keepAlive) && !isRunning
             val intent = Intent(context, MediaControlService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_ARTIST, artist)
                 putExtra(EXTRA_ART_URL, artworkUrl)
                 putExtra(EXTRA_PLAYING, isPlaying)
+                putExtra(EXTRA_KEEP_ALIVE, keepAlive)
                 putExtra(EXTRA_POSITION, positionMs)
                 putExtra(EXTRA_DURATION, durationMs)
                 putExtra(EXTRA_RATE, playbackRate)
@@ -93,7 +105,7 @@ class MediaControlService : Service() {
                 try {
                     context.startService(intent)
                 } catch (_: Exception) {
-                    if (isPlaying) {
+                    if (isPlaying || keepAlive) {
                         intent.putExtra(EXTRA_EXPECT_FGS, true)
                         ContextCompat.startForegroundService(context, intent)
                     }
@@ -121,7 +133,9 @@ class MediaControlService : Service() {
         mediaSession = MediaSessionCompat(this, "NadaMusicPlayerSession").apply {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
+                    cancelDetach()
                     currentlyPlaying = true
+                    currentBuffering = false
                     lastReportedAtMs = SystemClock.elapsedRealtime()
                     updatePlaybackState()
                     promoteToForeground(buildNotification())
@@ -129,20 +143,17 @@ class MediaControlService : Service() {
                 }
 
                 override fun onPause() {
-                    currentlyPlaying = false
-                    lastReportedAtMs = SystemClock.elapsedRealtime()
-                    updatePlaybackState()
-                    val notif = buildNotification()
-                    stopForeground(STOP_FOREGROUND_DETACH)
-                    notificationManager.notify(NOTIF_ID, notif)
+                    detachForegroundNow()
                     onMediaAction?.invoke("pause", 0L)
                 }
 
                 override fun onSkipToNext() {
+                    enterTransitionMode()
                     onMediaAction?.invoke("next", 0L)
                 }
 
                 override fun onSkipToPrevious() {
+                    enterTransitionMode()
                     onMediaAction?.invoke("prev", 0L)
                 }
 
@@ -173,25 +184,24 @@ class MediaControlService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_PLAY -> {
+                cancelDetach()
                 currentlyPlaying = true
+                currentBuffering = false
                 lastReportedAtMs = SystemClock.elapsedRealtime()
                 updatePlaybackState()
                 promoteToForeground(buildNotification())
                 onMediaAction?.invoke("play", 0L)
             }
             ACTION_PAUSE -> {
-                currentlyPlaying = false
-                lastReportedAtMs = SystemClock.elapsedRealtime()
-                updatePlaybackState()
-                val notif = buildNotification()
-                stopForeground(STOP_FOREGROUND_DETACH)
-                notificationManager.notify(NOTIF_ID, notif)
+                detachForegroundNow()
                 onMediaAction?.invoke("pause", 0L)
             }
             ACTION_NEXT -> {
+                enterTransitionMode()
                 onMediaAction?.invoke("next", 0L)
             }
             ACTION_PREV -> {
+                enterTransitionMode()
                 onMediaAction?.invoke("prev", 0L)
             }
             ACTION_UPDATE -> {
@@ -200,13 +210,16 @@ class MediaControlService : Service() {
                 val newArtist = intent.getStringExtra(EXTRA_ARTIST) ?: "NADA Ruang Dengar"
                 val newArtUrl = intent.getStringExtra(EXTRA_ART_URL) ?: ""
                 val newPlaying = intent.getBooleanExtra(EXTRA_PLAYING, false)
+                val keepAlive = intent.getBooleanExtra(EXTRA_KEEP_ALIVE, false)
                 val newPos = intent.getLongExtra(EXTRA_POSITION, 0L)
                 val newDur = intent.getLongExtra(EXTRA_DURATION, 0L)
                 val newRate = intent.getFloatExtra(EXTRA_RATE, 1f).let { if (it > 0f) it else 1f }
 
+                val newBuffering = !newPlaying && keepAlive
                 val metaChanged = newTitle != currentTitle || newArtist != currentArtist
                 val durChanged = abs(newDur - currentDurationMs) > 1000L
                 val playingChanged = newPlaying != currentlyPlaying
+                val bufferingChanged = newBuffering != currentBuffering
                 val artChanged = newArtUrl != currentArtUrl
 
                 val now = SystemClock.elapsedRealtime()
@@ -218,6 +231,7 @@ class MediaControlService : Service() {
                 currentTitle = newTitle
                 currentArtist = newArtist
                 currentlyPlaying = newPlaying
+                currentBuffering = newBuffering
                 currentPositionMs = newPos
                 currentDurationMs = newDur
                 currentRate = newRate
@@ -236,25 +250,106 @@ class MediaControlService : Service() {
                 if (metaChanged || durChanged || artChanged) {
                     updateMetadata()
                 }
-                if (playingChanged || posJumped || rateChanged || durChanged || lastNotifKey.isEmpty()) {
+                if (playingChanged || bufferingChanged || posJumped || rateChanged || durChanged || lastNotifKey.isEmpty()) {
                     updatePlaybackState()
                 }
 
-                val notifKey = "$currentTitle|$currentArtist|$currentlyPlaying|$currentArtUrl"
-                if (expectFgs || playingChanged || metaChanged || notifKey != lastNotifKey) {
+                val notifKey = "$currentTitle|$currentArtist|$currentlyPlaying|$currentBuffering|$currentArtUrl"
+                val shouldUpdateNotif = expectFgs || playingChanged || bufferingChanged || metaChanged || notifKey != lastNotifKey
+                if (shouldUpdateNotif) {
                     lastNotifKey = notifKey
+                }
+
+                if (currentlyPlaying) {
+                    cancelDetach()
+                    if (shouldUpdateNotif) promoteToForeground(buildNotification())
+                    else ensureWakeLock()
+                } else if (keepAlive) {
+                    if (shouldUpdateNotif) promoteToForeground(buildNotification())
+                    else ensureWakeLock()
+                    scheduleDetach()
+                } else {
+                    cancelDetach()
+                    releaseWakeLock()
                     val notif = buildNotification()
-                    if (currentlyPlaying) {
-                        promoteToForeground(notif)
-                    } else {
-                        if (expectFgs) promoteToForeground(notif)
-                        stopForeground(STOP_FOREGROUND_DETACH)
-                        notificationManager.notify(NOTIF_ID, notif)
-                    }
+                    if (expectFgs) promoteToForeground(notif)
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    if (shouldUpdateNotif) notificationManager.notify(NOTIF_ID, notif)
                 }
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun enterTransitionMode() {
+        currentlyPlaying = false
+        currentBuffering = true
+        lastReportedAtMs = SystemClock.elapsedRealtime()
+        updatePlaybackState()
+        promoteToForeground(buildNotification())
+        scheduleDetach()
+    }
+
+    private fun detachForegroundNow() {
+        cancelDetach()
+        currentlyPlaying = false
+        currentBuffering = false
+        lastReportedAtMs = SystemClock.elapsedRealtime()
+        releaseWakeLock()
+        updatePlaybackState()
+        val notif = buildNotification()
+        stopForeground(STOP_FOREGROUND_DETACH)
+        notificationManager.notify(NOTIF_ID, notif)
+    }
+
+    private fun scheduleDetach() {
+        cancelDetach()
+        val r = Runnable {
+            if (!isServiceDestroyed && !currentlyPlaying) {
+                currentBuffering = false
+                releaseWakeLock()
+                updatePlaybackState()
+                stopForeground(STOP_FOREGROUND_DETACH)
+                try {
+                    notificationManager.notify(NOTIF_ID, buildNotification())
+                } catch (_: Exception) {
+                }
+            }
+        }
+        detachRunnable = r
+        handler.postDelayed(r, TRANSITION_GRACE_MS)
+    }
+
+    private fun cancelDetach() {
+        detachRunnable?.let { handler.removeCallbacks(it) }
+        detachRunnable = null
+    }
+
+    private fun ensureWakeLock() {
+        try {
+            if (serviceWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                serviceWakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "NadaMusicPlayer::MediaServiceLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (serviceWakeLock?.isHeld == false) {
+                serviceWakeLock?.acquire(3 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (serviceWakeLock?.isHeld == true) {
+                serviceWakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun fetchArtworkAsync(urlStr: String) {
@@ -300,10 +395,10 @@ class MediaControlService : Service() {
     }
 
     private fun updatePlaybackState() {
-        val stateCode = if (currentlyPlaying) {
-            PlaybackStateCompat.STATE_PLAYING
-        } else {
-            PlaybackStateCompat.STATE_PAUSED
+        val stateCode = when {
+            currentlyPlaying -> PlaybackStateCompat.STATE_PLAYING
+            currentBuffering -> PlaybackStateCompat.STATE_BUFFERING
+            else -> PlaybackStateCompat.STATE_PAUSED
         }
         val actions = PlaybackStateCompat.ACTION_PLAY or
             PlaybackStateCompat.ACTION_PAUSE or
@@ -321,22 +416,23 @@ class MediaControlService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        val playPauseIcon = if (currentlyPlaying) R.drawable.ic_ctrl_pause else R.drawable.ic_ctrl_play
-        val playPauseLabel = if (currentlyPlaying) "Jeda" else "Putar"
-        val playPauseAction = if (currentlyPlaying) ACTION_PAUSE else ACTION_PLAY
+        val showPause = currentlyPlaying || currentBuffering
+        val playPauseIcon = if (showPause) R.drawable.ic_ctrl_pause else R.drawable.ic_ctrl_play
+        val playPauseLabel = if (showPause) "Jeda" else "Putar"
+        val playPauseAction = if (showPause) ACTION_PAUSE else ACTION_PLAY
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_nada)
             .setContentTitle(currentTitle)
             .setContentText(currentArtist)
-            .setSubText("Nada Music Player")
+            .setSubText(if (currentBuffering) "Memuat lagu..." else "Nada Music Player")
             .setLargeIcon(currentArtBitmap ?: fallbackBitmap)
             .setContentIntent(openAppIntent())
             .setDeleteIntent(actionIntent(ACTION_STOP, 104))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .setOngoing(currentlyPlaying)
+            .setOngoing(showPause)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .addAction(R.drawable.ic_ctrl_prev, "Sebelumnya", actionIntent(ACTION_PREV, 101))
@@ -351,6 +447,7 @@ class MediaControlService : Service() {
     }
 
     private fun promoteToForeground(notification: Notification) {
+        ensureWakeLock()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIF_ID,
@@ -402,6 +499,8 @@ class MediaControlService : Service() {
     }
 
     private fun stopAndClear() {
+        cancelDetach()
+        releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         notificationManager.cancel(NOTIF_ID)
         stopSelf()
@@ -415,6 +514,8 @@ class MediaControlService : Service() {
     override fun onDestroy() {
         isServiceDestroyed = true
         isRunning = false
+        cancelDetach()
+        releaseWakeLock()
         try {
             mediaSession.isActive = false
             mediaSession.release()

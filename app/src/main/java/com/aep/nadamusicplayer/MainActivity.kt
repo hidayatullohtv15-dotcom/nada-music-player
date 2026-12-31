@@ -12,7 +12,6 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -49,7 +48,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var errorOverlay: LinearLayout
     private lateinit var errorText: TextView
 
-    private var wakeLock: PowerManager.WakeLock? = null
     private var currentBaseUrl: String? = null
     private var hasPageError = false
     private var lastBackPress = 0L
@@ -61,7 +59,7 @@ class MainActivity : AppCompatActivity() {
     private val tunnelPattern =
         Pattern.compile("https://[a-zA-Z0-9.-]+\\.trycloudflare\\.com")
 
-    @SuppressLint("SetJavaScriptEnabled", "WakelockTimeout")
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -93,18 +91,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        try {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            wakeLock = pm?.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "NadaMusicPlayer::PlaybackWakeLock"
-            )?.apply {
-                setReferenceCounted(false)
-                acquire(6 * 60 * 60 * 1000L)
-            }
-        } catch (_: Exception) {
-        }
-
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (webView.visibility == View.VISIBLE && webView.canGoBack()) {
@@ -126,6 +112,15 @@ class MainActivity : AppCompatActivity() {
         })
 
         connectToServer()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        try {
+            webView.onResume()
+            webView.resumeTimers()
+        } catch (_: Exception) {
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -270,6 +265,7 @@ class MainActivity : AppCompatActivity() {
             artist: String?,
             artworkUrl: String?,
             isPlaying: Boolean,
+            keepAlive: Boolean,
             positionMs: Long,
             durationMs: Long,
             playbackRate: Double
@@ -286,13 +282,14 @@ class MainActivity : AppCompatActivity() {
             val rate = if (playbackRate > 0.0 && playbackRate.isFinite()) playbackRate.toFloat() else 1f
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                if (!isPlaying && !MediaControlService.isRunning) return@runOnUiThread
+                if (!isPlaying && !keepAlive && !MediaControlService.isRunning) return@runOnUiThread
                 MediaControlService.sendUpdate(
                     context = this@MainActivity,
                     title = t,
                     artist = a,
                     artworkUrl = resolvedArt,
                     isPlaying = isPlaying,
+                    keepAlive = keepAlive,
                     positionMs = positionMs.coerceAtLeast(0L),
                     durationMs = durationMs.coerceAtLeast(0L),
                     playbackRate = rate
@@ -313,6 +310,8 @@ class MainActivity : AppCompatActivity() {
               var lastArtist = "";
               var lastArt = "";
               var lastPosPush = 0;
+              var transitioningUntil = 0;
+              var lastWasPlaying = false;
 
               if (!("mediaSession" in navigator)) {
                 try {
@@ -381,7 +380,7 @@ class MainActivity : AppCompatActivity() {
                 }
               }
 
-              function pushState(force) {
+              function pushState(force, keepAlive) {
                 var a = document.getElementById("audio");
                 if (!a) return;
                 var now = Date.now();
@@ -389,14 +388,15 @@ class MainActivity : AppCompatActivity() {
                 pickMeta();
                 if (!lastTitle) return;
                 var playing = !a.paused && !a.ended;
+                var keep = !!keepAlive || (!playing && (a.ended || now < transitioningUntil));
                 var hasSrc = !!(a.currentSrc || a.getAttribute("src"));
-                if (!hasSrc && !playing) return;
+                if (!hasSrc && !playing && !keep) return;
                 var posMs = (isFinite(a.currentTime) && a.currentTime > 0) ? Math.floor(a.currentTime * 1000) : 0;
                 var durMs = (isFinite(a.duration) && a.duration > 0) ? Math.floor(a.duration * 1000) : 0;
                 var rate = (isFinite(a.playbackRate) && a.playbackRate > 0) ? a.playbackRate : 1;
                 lastPosPush = now;
                 try {
-                  window.NadaNative.update(lastTitle, lastArtist, lastArt, playing, posMs, durMs, rate);
+                  window.NadaNative.update(lastTitle, lastArtist, lastArt, playing, keep, posMs, durMs, rate);
                 } catch (e) {}
               }
 
@@ -404,28 +404,36 @@ class MainActivity : AppCompatActivity() {
                 var a = document.getElementById("audio");
                 try {
                   if (action === "play") {
+                    lastWasPlaying = true;
+                    transitioningUntil = Date.now() + 20000;
                     if (handlers.play) handlers.play();
                     else if (a) a.play();
-                    setTimeout(function() { pushState(true); }, 150);
+                    setTimeout(function() { pushState(true, true); }, 150);
                   } else if (action === "pause") {
+                    lastWasPlaying = false;
+                    transitioningUntil = 0;
                     if (handlers.pause) handlers.pause();
                     else if (a) a.pause();
-                    setTimeout(function() { pushState(true); }, 100);
+                    setTimeout(function() { pushState(true, false); }, 100);
                   } else if (action === "next") {
+                    transitioningUntil = Date.now() + 20000;
+                    pushState(true, true);
                     if (handlers.nexttrack) handlers.nexttrack();
                     else if (typeof playNext === "function") playNext(false);
-                    setTimeout(function() { pushState(true); }, 400);
+                    setTimeout(function() { pushState(true, true); }, 400);
                   } else if (action === "prev") {
+                    transitioningUntil = Date.now() + 20000;
+                    pushState(true, true);
                     if (handlers.previoustrack) handlers.previoustrack();
                     else if (typeof playPrev === "function") playPrev();
-                    setTimeout(function() { pushState(true); }, 400);
+                    setTimeout(function() { pushState(true, true); }, 400);
                   } else if (action === "seek") {
                     var sec = Math.max(0, (seekMs || 0) / 1000);
                     if (handlers.seekto) handlers.seekto({ seekTime: sec });
                     else if (a && isFinite(a.duration) && a.duration > 0) {
                       a.currentTime = Math.min(a.duration, sec);
                     }
-                    setTimeout(function() { pushState(true); }, 120);
+                    setTimeout(function() { pushState(true, lastWasPlaying); }, 120);
                   }
                 } catch (e) {}
               };
@@ -435,14 +443,46 @@ class MainActivity : AppCompatActivity() {
                 if (!a) return false;
                 if (!a.__nadaEvtBound) {
                   a.__nadaEvtBound = true;
-                  ["loadstart", "loadedmetadata", "play", "pause", "seeked", "ratechange", "ended"].forEach(function(ev) {
-                    a.addEventListener(ev, function() { pushState(true); });
+                  a.addEventListener("ended", function() {
+                    transitioningUntil = Date.now() + 20000;
+                    pushState(true, true);
+                  });
+                  a.addEventListener("loadstart", function() {
+                    var keep = Date.now() < transitioningUntil || lastWasPlaying;
+                    if (keep) transitioningUntil = Math.max(transitioningUntil, Date.now() + 20000);
+                    pushState(true, keep);
+                  });
+                  ["waiting", "stalled"].forEach(function(ev) {
+                    a.addEventListener(ev, function() {
+                      if (Date.now() < transitioningUntil || lastWasPlaying) pushState(true, true);
+                    });
+                  });
+                  ["loadedmetadata", "seeked", "ratechange"].forEach(function(ev) {
+                    a.addEventListener(ev, function() {
+                      pushState(true, Date.now() < transitioningUntil);
+                    });
+                  });
+                  a.addEventListener("play", function() {
+                    lastWasPlaying = true;
+                    transitioningUntil = Math.max(transitioningUntil, Date.now() + 20000);
+                    pushState(true, true);
                   });
                   a.addEventListener("playing", function() {
-                    pushState(true);
-                    setTimeout(function() { pushState(true); }, 250);
+                    lastWasPlaying = true;
+                    transitioningUntil = 0;
+                    pushState(true, false);
+                    setTimeout(function() { pushState(true, false); }, 250);
                   });
-                  a.addEventListener("timeupdate", function() { pushState(false); });
+                  a.addEventListener("pause", function() {
+                    var keep = a.ended || Date.now() < transitioningUntil;
+                    if (!keep) lastWasPlaying = false;
+                    pushState(true, keep);
+                  });
+                  a.addEventListener("error", function() {
+                    var keep = Date.now() < transitioningUntil || lastWasPlaying;
+                    pushState(true, keep);
+                  });
+                  a.addEventListener("timeupdate", function() { pushState(false, false); });
                 }
                 return true;
               }
@@ -460,7 +500,7 @@ class MainActivity : AppCompatActivity() {
                 if (a && !a.paused && !a.ended) {
                   var oldT = lastTitle, oldA = lastArt;
                   pickMeta();
-                  if (lastTitle !== oldT || lastArt !== oldA) pushState(true);
+                  if (lastTitle !== oldT || lastArt !== oldA) pushState(true, false);
                 }
               }, 1500);
             })();
@@ -483,7 +523,7 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             cacheMode = WebSettings.LOAD_DEFAULT
             setSupportMultipleWindows(false)
-            userAgentString = "${userAgentString ?: ""} NadaMusicPlayer/1.1"
+            userAgentString = "${userAgentString ?: ""} NadaMusicPlayer/1.1.1"
         }
 
         webView.addJavascriptInterface(NadaMediaBridge(), "NadaNative")
@@ -607,10 +647,6 @@ class MainActivity : AppCompatActivity() {
         MediaControlService.onMediaAction = null
         if (isFinishing) {
             MediaControlService.stop(this)
-        }
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {
         }
         try {
             (webView.parent as? ViewGroup)?.removeView(webView)
