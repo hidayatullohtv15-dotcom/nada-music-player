@@ -1,19 +1,23 @@
 package com.aep.nadamusicplayer
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -29,6 +33,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -67,6 +73,25 @@ class MainActivity : AppCompatActivity() {
 
         buildUi()
         configureWebView()
+        requestNotificationPermissionIfNeeded()
+
+        MediaControlService.onMediaAction = { action, seekMs ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    val js = when (action) {
+                        "play" -> "window.__nadaAction && window.__nadaAction('play', 0);"
+                        "pause" -> "window.__nadaAction && window.__nadaAction('pause', 0);"
+                        "next" -> "window.__nadaAction && window.__nadaAction('next', 0);"
+                        "prev" -> "window.__nadaAction && window.__nadaAction('prev', 0);"
+                        "seek" -> "window.__nadaAction && window.__nadaAction('seek', $seekMs);"
+                        else -> ""
+                    }
+                    if (js.isNotEmpty()) {
+                        webView.evaluateJavascript(js, null)
+                    }
+                }
+            }
+        }
 
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -101,6 +126,22 @@ class MainActivity : AppCompatActivity() {
         })
 
         connectToServer()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1001
+                )
+            }
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -222,6 +263,211 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
+    inner class NadaMediaBridge {
+        @JavascriptInterface
+        fun update(
+            title: String?,
+            artist: String?,
+            artworkUrl: String?,
+            isPlaying: Boolean,
+            positionMs: Long,
+            durationMs: Long,
+            playbackRate: Double
+        ) {
+            val t = title?.trim().orEmpty().ifEmpty { "Nada Music Player" }
+            val a = artist?.trim().orEmpty().ifEmpty { "NADA Ruang Dengar" }
+            val rawArt = artworkUrl?.trim().orEmpty()
+            val resolvedArt = when {
+                rawArt.startsWith("http://") || rawArt.startsWith("https://") -> rawArt
+                rawArt.startsWith("/") && !currentBaseUrl.isNullOrBlank() ->
+                    "${currentBaseUrl!!.trimEnd('/')}$rawArt"
+                else -> ""
+            }
+            val rate = if (playbackRate > 0.0 && playbackRate.isFinite()) playbackRate.toFloat() else 1f
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (!isPlaying && !MediaControlService.isRunning) return@runOnUiThread
+                MediaControlService.sendUpdate(
+                    context = this@MainActivity,
+                    title = t,
+                    artist = a,
+                    artworkUrl = resolvedArt,
+                    isPlaying = isPlaying,
+                    positionMs = positionMs.coerceAtLeast(0L),
+                    durationMs = durationMs.coerceAtLeast(0L),
+                    playbackRate = rate
+                )
+            }
+        }
+    }
+
+    private fun injectMediaBridge(view: WebView?) {
+        val js = """
+            (function() {
+              if (window.__nadaBridgeInstalled) return;
+              if (!window.NadaNative) return;
+              window.__nadaBridgeInstalled = true;
+
+              var handlers = {};
+              var lastTitle = "";
+              var lastArtist = "";
+              var lastArt = "";
+              var lastPosPush = 0;
+
+              if (!("mediaSession" in navigator)) {
+                try {
+                  window.MediaMetadata = window.MediaMetadata || function(o) {
+                    this.title = (o && o.title) || "";
+                    this.artist = (o && o.artist) || "";
+                    this.album = (o && o.album) || "";
+                    this.artwork = (o && o.artwork) || [];
+                  };
+                  Object.defineProperty(navigator, "mediaSession", {
+                    configurable: true,
+                    value: {
+                      metadata: null,
+                      playbackState: "none",
+                      setActionHandler: function(action, fn) {
+                        if (typeof fn === "function") handlers[action] = fn;
+                        else delete handlers[action];
+                      },
+                      setPositionState: function() {}
+                    }
+                  });
+                } catch (e) {}
+              } else {
+                try {
+                  var ms = navigator.mediaSession;
+                  if (ms && typeof ms.setActionHandler === "function" && !ms.__nadaHooked) {
+                    ms.__nadaHooked = true;
+                    var origSet = ms.setActionHandler.bind(ms);
+                    ms.setActionHandler = function(action, fn) {
+                      if (typeof fn === "function") handlers[action] = fn;
+                      else delete handlers[action];
+                      try { return origSet(action, fn); } catch (e) {}
+                    };
+                  }
+                } catch (e) {}
+              }
+
+              function pickMeta() {
+                var title = "", artist = "", art = "";
+                try {
+                  var md = ("mediaSession" in navigator && navigator.mediaSession) ? navigator.mediaSession.metadata : null;
+                  if (md) {
+                    title = md.title || "";
+                    artist = md.artist || "";
+                    if (md.artwork && md.artwork.length > 0 && md.artwork[0] && md.artwork[0].src) {
+                      art = md.artwork[0].src;
+                    }
+                  }
+                } catch (e) {}
+                if (!title) {
+                  try {
+                    var tEl = document.querySelector("#miniTitle, #npTitle, #deskTitle, .mini-title");
+                    if (tEl && tEl.textContent) title = tEl.textContent.trim();
+                  } catch (e) {}
+                }
+                if (!artist) {
+                  try {
+                    var aEl = document.querySelector("#miniArtist, #npArtist, #deskArtist, .mini-artist");
+                    if (aEl && aEl.textContent) artist = aEl.textContent.trim();
+                  } catch (e) {}
+                }
+                if (title && title !== "Belum ada lagu diputar") {
+                  lastTitle = title;
+                  lastArtist = artist || "NADA Ruang Dengar";
+                  if (art) lastArt = art;
+                }
+              }
+
+              function pushState(force) {
+                var a = document.getElementById("audio");
+                if (!a) return;
+                var now = Date.now();
+                if (!force && (now - lastPosPush) < 900) return;
+                pickMeta();
+                if (!lastTitle) return;
+                var playing = !a.paused && !a.ended;
+                var hasSrc = !!(a.currentSrc || a.getAttribute("src"));
+                if (!hasSrc && !playing) return;
+                var posMs = (isFinite(a.currentTime) && a.currentTime > 0) ? Math.floor(a.currentTime * 1000) : 0;
+                var durMs = (isFinite(a.duration) && a.duration > 0) ? Math.floor(a.duration * 1000) : 0;
+                var rate = (isFinite(a.playbackRate) && a.playbackRate > 0) ? a.playbackRate : 1;
+                lastPosPush = now;
+                try {
+                  window.NadaNative.update(lastTitle, lastArtist, lastArt, playing, posMs, durMs, rate);
+                } catch (e) {}
+              }
+
+              window.__nadaAction = function(action, seekMs) {
+                var a = document.getElementById("audio");
+                try {
+                  if (action === "play") {
+                    if (handlers.play) handlers.play();
+                    else if (a) a.play();
+                    setTimeout(function() { pushState(true); }, 150);
+                  } else if (action === "pause") {
+                    if (handlers.pause) handlers.pause();
+                    else if (a) a.pause();
+                    setTimeout(function() { pushState(true); }, 100);
+                  } else if (action === "next") {
+                    if (handlers.nexttrack) handlers.nexttrack();
+                    else if (typeof playNext === "function") playNext(false);
+                    setTimeout(function() { pushState(true); }, 400);
+                  } else if (action === "prev") {
+                    if (handlers.previoustrack) handlers.previoustrack();
+                    else if (typeof playPrev === "function") playPrev();
+                    setTimeout(function() { pushState(true); }, 400);
+                  } else if (action === "seek") {
+                    var sec = Math.max(0, (seekMs || 0) / 1000);
+                    if (handlers.seekto) handlers.seekto({ seekTime: sec });
+                    else if (a && isFinite(a.duration) && a.duration > 0) {
+                      a.currentTime = Math.min(a.duration, sec);
+                    }
+                    setTimeout(function() { pushState(true); }, 120);
+                  }
+                } catch (e) {}
+              };
+
+              function bindAudio() {
+                var a = document.getElementById("audio");
+                if (!a) return false;
+                if (!a.__nadaEvtBound) {
+                  a.__nadaEvtBound = true;
+                  ["loadstart", "loadedmetadata", "play", "pause", "seeked", "ratechange", "ended"].forEach(function(ev) {
+                    a.addEventListener(ev, function() { pushState(true); });
+                  });
+                  a.addEventListener("playing", function() {
+                    pushState(true);
+                    setTimeout(function() { pushState(true); }, 250);
+                  });
+                  a.addEventListener("timeupdate", function() { pushState(false); });
+                }
+                return true;
+              }
+
+              if (!bindAudio()) {
+                var tries = 0;
+                var iv = setInterval(function() {
+                  tries++;
+                  if (bindAudio() || tries > 30) clearInterval(iv);
+                }, 500);
+              }
+
+              setInterval(function() {
+                var a = document.getElementById("audio");
+                if (a && !a.paused && !a.ended) {
+                  var oldT = lastTitle, oldA = lastArt;
+                  pickMeta();
+                  if (lastTitle !== oldT || lastArt !== oldA) pushState(true);
+                }
+              }, 1500);
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
         val cm = CookieManager.getInstance()
@@ -237,9 +483,10 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             cacheMode = WebSettings.LOAD_DEFAULT
             setSupportMultipleWindows(false)
-            userAgentString = "${userAgentString ?: ""} NadaMusicPlayer/1.0"
+            userAgentString = "${userAgentString ?: ""} NadaMusicPlayer/1.1"
         }
 
+        webView.addJavascriptInterface(NadaMediaBridge(), "NadaNative")
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -250,8 +497,14 @@ class MainActivity : AppCompatActivity() {
                 return handleUri(uri)
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                injectMediaBridge(view)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                injectMediaBridge(view)
                 if (!hasPageError && !isFinishing && !isDestroyed) {
                     splashOverlay.visibility = View.GONE
                     errorOverlay.visibility = View.GONE
@@ -351,6 +604,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        MediaControlService.onMediaAction = null
+        if (isFinishing) {
+            MediaControlService.stop(this)
+        }
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
